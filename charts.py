@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""RemoteFlight charts: openAIP data -> one compact chart file per country, for RF GPS.
+
+  OPENAIP_API_KEY=... python3 charts.py fetch raw/            download everything from openAIP
+  python3 charts.py build raw/ out/ --base-url URL [--previous old-manifest.json]
+  python3 charts.py all out/ --base-url URL [--previous ...]   fetch into out/raw, then build
+
+fetch pages through the openAIP Core API (https://api.core.openaip.net/api) for airspaces,
+airports, navaids and reporting points, the whole world at once, and saves raw/<kind>.json.
+It waits and retries on HTTP 429 (rate limit) and on 5xx answers, as openAIP asks.
+
+build groups the items by country and writes, per country:
+  out/<cc>.json.deflate   the chart (format 2 below), raw DEFLATE, which iOS reads with
+                          NSData.decompressed(using: .zlib)
+  out/manifest.json       {"format": 2, "generated", "source", "license", "attribution",
+                           "countries": [{"cc", "date", "bytes", "sha256", "url", "b", "counts"}]}
+A country whose content did not change since --previous keeps its old date, so apps only
+download what changed. build prints "changed: N" so a workflow can skip publishing.
+
+Chart format 2 (short keys keep it small; RF GPS's ChartStore also reads format 1 files):
+  {"format": 2, "cc", "source": "openAIP", "date",
+   "airspaces": [{"id", "n" name, "c" category, "k" kind name or absent, "cl" ICAO class or absent,
+                  "lo": [ft, ref], "hi": [ft, ref], "b": [minLat, minLon, maxLat, maxLon],
+                  "p": [[lat, lon, lat, lon, ...], ...]}],
+   "airports":  [{"id", "i" ICAO or "", "n", "t" type, "la", "lo", "el" ft,
+                  "r": [[name, true course, length m, surface]], "f": [[MHz, type, name]]}],
+   "navaids":   [{"id", "i" ident, "n", "t" type, "la", "lo", "f" frequency, "u" unit}],
+   "points":    [{"id", "n", "la", "lo", "c" compulsory 0/1}]}
+Altitudes are feet with a reference "MSL", "GND" or "STD" (a flight level, ft = FL * 100).
+"id" is openAIP's _id. openAIP data is CC BY-NC 4.0: the app credits openAIP and the data stays free.
+"""
+import argparse, datetime, hashlib, json, os, sys, time, urllib.error, urllib.request, zlib
+
+API = os.environ.get("OPENAIP_API_URL", "https://api.core.openaip.net/api")
+KINDS = {"airspaces": "airspaces", "airports": "airports", "navaids": "navaids", "points": "reporting-points"}
+M_TO_FT = 3.28084
+
+# openAIP Core API enums (from its OpenAPI schemas, read 2026-12-16).
+ASP_TYPES = {0: None, 1: "Restricted", 2: "Danger area", 3: "Prohibited", 4: "CTR", 5: "TMZ", 6: "RMZ",
+             7: "TMA", 8: "TRA", 9: "TSA", 10: "FIR", 11: "UIR", 12: "ADIZ", 13: "ATZ", 14: "MATZ",
+             15: "Airway", 16: "Military training route", 17: "Alert area", 18: "Warning area",
+             19: "Protected area", 20: "HTZ", 21: "Gliding sector", 22: "Transponder setting area",
+             23: "TIZ", 24: "TIA", 25: "Military training area", 26: "CTA", 27: "ACC sector",
+             28: "Sport or recreation area", 29: "Low overflight restriction", 30: "Military route",
+             31: "TSA/TRA feeding route", 32: "VFR sector", 33: "FIS sector", 34: "LTA", 35: "UTA",
+             36: "Military CTR"}
+# The app's drawing category for a type; None: by ICAO class.
+ASP_CATEGORY = {1: "RESTRICTED", 2: "DANGER", 3: "PROHIBITED", 4: "CTR", 36: "CTR", 5: "TMZ", 6: "RMZ",
+                7: "TMA", 10: "FIR", 11: "FIR", 13: "ATZ", 14: "ATZ", 20: "ATZ", 21: "GLIDING",
+                8: "TRA", 9: "TRA", 25: "TRA", 17: "DANGER", 18: "DANGER", 12: "ADIZ"}
+ICAO_CLASS = {0: "A", 1: "B", 2: "C", 3: "D", 4: "E", 5: "F", 6: "G"}
+APT_TYPES = {0: "APT", 1: "GLIDING", 2: "AF_CIVIL", 3: "INTL_APT", 4: "HELI_MIL", 5: "AF_MIL",
+             6: "UL_FLYING_SITE", 7: "HELI_CIVIL", 8: "AD_CLOSED", 9: "APT_IFR", 10: "AF_WATER",
+             11: "LDG_STRIP", 12: "AG_STRIP", 13: "ALTIPORT"}
+FREQ_TYPES = {0: "APPROACH", 1: "APRON", 2: "ARRIVAL", 3: "CENTER", 4: "CTAF", 5: "DELIVERY",
+              6: "DEPARTURE", 7: "FIS", 8: "GLIDING", 9: "GROUND", 10: "INFO", 11: "MULTICOM",
+              12: "UNICOM", 13: "RADAR", 14: "TOWER", 15: "ATIS", 16: "RADIO", 17: "OTHER", 18: "AIRMET",
+              19: "AWOS", 20: "LIGHTS", 21: "VOLMET", 22: "AFIS", 23: "ASOS", 24: "AWIS", 25: "EMERGENCY",
+              26: "CLEARANCE", 27: "RCO", 28: "GCO", 29: "FSS", 30: "CLASS C", 31: "CLASS B",
+              32: "VFR ADVISORY", 33: "TRSA"}
+SURFACES = {0: "ASPH", 1: "CONC", 2: "GRAS", 3: "SAND", 4: "WATE", 5: "BITU", 6: "BRIC", 7: "MACA",
+            8: "STON", 9: "CORA", 10: "CLAY", 11: "LATE", 12: "GRVL", 13: "EART", 14: "ICE", 15: "SNOW",
+            16: "LAMI", 17: "META", 18: "MATS", 19: "PSP", 20: "WOOD", 21: "NBIT", 22: "UNKN"}
+NAV_TYPES = {0: "DME", 1: "TACAN", 2: "NDB", 3: "VOR", 4: "VOR-DME", 5: "VORTAC", 6: "DVOR",
+             7: "DVOR-DME", 8: "DVORTAC"}
+LIMIT_REF = {0: "GND", 1: "MSL", 2: "STD"}
+
+
+# ---------------------------------------------------------------------------------------- fetch
+
+def get_json(url, key, tries=8):
+    """GET with the API key; waits and retries on 429 and 5xx (Retry-After if given)."""
+    delay = 5.0
+    for attempt in range(tries):
+        req = urllib.request.Request(url, headers={"x-openaip-api-key": key, "Accept": "application/json",
+                                                   "User-Agent": "RemoteFlightCharts/1"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code != 429 and e.code < 500:
+                raise
+            wait = e.headers.get("Retry-After")
+            wait = float(wait) if wait and wait.replace(".", "", 1).isdigit() else delay
+            print(f"  HTTP {e.code}, waiting {wait:.0f} s", file=sys.stderr)
+        except (urllib.error.URLError, TimeoutError) as e:
+            wait = delay
+            print(f"  {e}, waiting {wait:.0f} s", file=sys.stderr)
+        time.sleep(wait)
+        delay = min(delay * 2, 300)
+    raise SystemExit(f"giving up on {url}")
+
+
+def fetch(raw_dir, key, limit=1000, pause=0.5):
+    os.makedirs(raw_dir, exist_ok=True)
+    for kind, path in KINDS.items():
+        items, page = [], 1
+        while True:
+            data = get_json(f"{API}/{path}?page={page}&limit={limit}", key)
+            items += data.get("items", [])
+            total = data.get("totalPages", page)
+            print(f"{kind}: page {page}/{total}, {len(items)} items")
+            if not data.get("nextPage") or page >= total:
+                break
+            page = data["nextPage"]
+            time.sleep(pause)
+        with open(os.path.join(raw_dir, kind + ".json"), "w", encoding="utf-8") as fh:
+            json.dump(items, fh, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------------------- build
+
+def r5(x):
+    return round(float(x), 5)
+
+
+def limit(v):
+    if not v:
+        return [0, "GND"]
+    value, unit, ref = v.get("value", 0), v.get("unit", 1), LIMIT_REF.get(v.get("referenceDatum", 1), "MSL")
+    if unit == 6:                       # flight level
+        return [int(round(value * 100)), "STD"]
+    if unit == 0:                       # metres
+        value *= M_TO_FT
+    return [int(round(value)), ref]
+
+
+def point(item):
+    lon, lat = item["geometry"]["coordinates"][:2]
+    return r5(lat), r5(lon)
+
+
+def airspace(a):
+    g = a.get("geometry") or {}
+    rings = g.get("coordinates") or []
+    if g.get("type") == "MultiPolygon":
+        rings = [r for poly in rings for r in poly]
+    polys = []
+    for ring in rings:
+        flat, last = [], None
+        for lon, lat, *_ in ring:
+            p = (r5(lat), r5(lon))
+            if p != last:
+                flat += p
+                last = p
+        if len(flat) >= 6:
+            polys.append(flat)
+    if not polys:
+        return None
+    lats = [v for p in polys for v in p[0::2]]
+    lons = [v for p in polys for v in p[1::2]]
+    t, cls = a.get("type", 0), ICAO_CLASS.get(a.get("icaoClass"))
+    category = ASP_CATEGORY.get(t) or cls or "OTHER"
+    out = {"id": a["_id"], "n": a.get("name", ""), "c": category, "lo": limit(a.get("lowerLimit")),
+           "hi": limit(a.get("upperLimit")), "b": [min(lats), min(lons), max(lats), max(lons)], "p": polys}
+    if ASP_TYPES.get(t):
+        out["k"] = ASP_TYPES[t]
+    if cls:
+        out["cl"] = cls
+    return out
+
+
+def runways(rwys):
+    """openAIP lists each runway direction; pair reciprocals into one "03/21" entry."""
+    out, used = [], set()
+    live = [r for r in rwys or [] if r.get("operations", 0) == 0 and r.get("designator")]
+    for i, r in enumerate(live):
+        if i in used:
+            continue
+        name, heading = r["designator"], r.get("trueHeading", 0)
+        for j in range(i + 1, len(live)):
+            o = live[j]
+            if j not in used and abs((o.get("trueHeading", 0) - heading) % 360 - 180) <= 10:
+                used.add(j)
+                name = f"{name}/{o['designator']}"
+                break
+        length = (r.get("dimension") or {}).get("length", {}).get("value", 0)
+        surface = SURFACES.get(((r.get("surface") or {}).get("mainComposite")), "")
+        out.append([name, int(heading), int(length), surface])
+    return out
+
+
+def airport(a):
+    lat, lon = point(a)
+    elev = (a.get("elevation") or {}).get("value", 0) * M_TO_FT
+    freqs = [[f.get("value", ""), FREQ_TYPES.get(f.get("type"), "OTHER"), f.get("name", "")]
+             for f in a.get("frequencies") or [] if f.get("value")]
+    return {"id": a["_id"], "i": a.get("icaoCode", ""), "n": a.get("name", ""),
+            "t": APT_TYPES.get(a.get("type"), "APT"), "la": lat, "lo": lon, "el": int(round(elev)),
+            "r": runways(a.get("runways")), "f": freqs}
+
+
+def navaid(n):
+    lat, lon = point(n)
+    f = n.get("frequency") or {}
+    value = f.get("value", "")
+    unit = "kHz" if f.get("unit") == 1 else "MHz"
+    if unit == "kHz" and value.endswith(".000"):
+        value = value[:-4]
+    return {"id": n["_id"], "i": n.get("identifier", ""), "n": n.get("name", ""),
+            "t": NAV_TYPES.get(n.get("type"), "VOR"), "la": lat, "lo": lon, "f": value, "u": unit}
+
+
+def reporting_point(p):
+    lat, lon = point(p)
+    return {"id": p["_id"], "n": p.get("name", ""), "la": lat, "lo": lon, "c": 1 if p.get("compulsory") else 0}
+
+
+CONVERT = {"airspaces": airspace, "airports": airport, "navaids": navaid, "points": reporting_point}
+
+
+def build(raw_dir, out_dir, base_url, previous=None, today=None):
+    today = today or datetime.date.today().isoformat()
+    os.makedirs(out_dir, exist_ok=True)
+    charts = {}
+    for kind, convert in CONVERT.items():
+        path = os.path.join(raw_dir, kind + ".json")
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            for item in json.load(fh):
+                cc = (item.get("country") or "").upper()
+                if len(cc) != 2 or not item.get("geometry"):
+                    continue
+                try:
+                    v = convert(item)
+                except (KeyError, TypeError, ValueError) as e:
+                    print(f"skipped {kind} {item.get('_id')}: {e}", file=sys.stderr)
+                    continue
+                if v:
+                    charts.setdefault(cc, {k: [] for k in CONVERT})[kind].append(v)
+
+    old = {}
+    if previous and os.path.exists(previous):
+        with open(previous, encoding="utf-8") as fh:
+            old = {c["cc"]: c for c in json.load(fh).get("countries", [])}
+
+    countries, changed = [], 0
+    for cc in sorted(charts):
+        c = charts[cc]
+        for v in c.values():
+            v.sort(key=lambda x: x["id"])            # stable order: same data, same bytes
+        content = json.dumps(c, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        digest = hashlib.sha256(content.encode()).hexdigest()
+        prev = old.get(cc)
+        date = prev["date"] if prev and prev.get("content") == digest else today
+        changed += date == today
+        chart = dict(format=2, cc=cc.lower(), source="openAIP", date=date, **c)
+        data = json.dumps(chart, ensure_ascii=False, separators=(",", ":")).encode()
+        comp = zlib.compressobj(9, zlib.DEFLATED, -15)          # raw DEFLATE, no header
+        blob = comp.compress(data) + comp.flush()
+        name = cc.lower() + ".json.deflate"
+        with open(os.path.join(out_dir, name), "wb") as fh:
+            fh.write(blob)
+        lats = [p["la"] for k in ("airports", "navaids", "points") for p in c[k]] + \
+               [v for a in c["airspaces"] for v in (a["b"][0], a["b"][2])]
+        lons = [p["lo"] for k in ("airports", "navaids", "points") for p in c[k]] + \
+               [v for a in c["airspaces"] for v in (a["b"][1], a["b"][3])]
+        countries.append({"cc": cc, "date": date, "bytes": len(blob), "size": len(data),
+                          "sha256": hashlib.sha256(blob).hexdigest(), "content": digest,
+                          "url": base_url.rstrip("/") + "/" + name,
+                          "b": [min(lats), min(lons), max(lats), max(lons)],
+                          "counts": {k: len(v) for k, v in c.items()}})
+    manifest = {"format": 2, "generated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                "source": "openAIP", "license": "CC BY-NC 4.0",
+                "attribution": "Chart data © openAIP (www.openaip.net), CC BY-NC 4.0", "countries": countries}
+    with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, ensure_ascii=False, indent=1)
+    total = sum(c["bytes"] for c in countries)
+    print(f"{len(countries)} countries, {total / 1e6:.1f} MB compressed, changed: {changed}")
+    return changed
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=["fetch", "build", "all"])
+    ap.add_argument("dirs", nargs="+")
+    ap.add_argument("--base-url", default="")
+    ap.add_argument("--previous")
+    ap.add_argument("--date", help="override today's date (tests)")
+    a = ap.parse_args()
+    key = os.environ.get("OPENAIP_API_KEY", "")
+    if a.command in ("fetch", "all") and not key:
+        raise SystemExit("set OPENAIP_API_KEY (openaip.net, profile, API Clients)")
+    if a.command == "fetch":
+        fetch(a.dirs[0], key)
+    elif a.command == "build":
+        build(a.dirs[0], a.dirs[1], a.base_url, a.previous, a.date)
+    else:
+        raw = os.path.join(a.dirs[0], "raw")
+        fetch(raw, key)
+        build(raw, a.dirs[0], a.base_url, a.previous, a.date)
+
+
+if __name__ == "__main__":
+    main()

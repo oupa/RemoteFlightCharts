@@ -1,0 +1,71 @@
+# Builds the RF GPS chart files from openAIP once a month and publishes them as a GitHub release.
+# Needs the repository secret OPENAIP_API_KEY (openaip.net > profile > API Clients).
+# Apps read https://github.com/<owner>/<repo>/releases/latest/download/manifest.json; each country's
+# "url" in it points at the release that holds that build.
+name: Charts
+
+on:
+  schedule:
+    - cron: "17 3 2 * *"        # 03:17 UTC on the 2nd of every month
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Publish even if no country changed"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: charts
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Tests
+        run: python -m unittest discover -s tests
+
+      - name: Previous manifest
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern manifest.json --dir previous || echo "no earlier release"
+
+      - name: Fetch from openAIP and build
+        id: build
+        env:
+          OPENAIP_API_KEY: ${{ secrets.OPENAIP_API_KEY }}
+        run: |
+          TAG="charts-$(date -u +%Y-%m-%d)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          PREV=""
+          [ -f previous/manifest.json ] && PREV="--previous previous/manifest.json"
+          python charts.py all out --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" $PREV | tee build.log
+          echo "changed=$(sed -n 's/.*changed: \([0-9]*\).*/\1/p' build.log | tail -1)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release
+        if: steps.build.outputs.changed != '0' || inputs.force
+        run: |
+          TAG="${{ steps.build.outputs.tag }}"
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --latest \
+            --title "Charts $(date -u +%Y-%m-%d)" \
+            --notes "openAIP data (www.openaip.net), CC BY-NC 4.0. $(tail -1 build.log)" \
+            out/manifest.json out/*.json.deflate
+
+      - name: Keep the last 6 releases
+        if: steps.build.outputs.changed != '0' || inputs.force
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[6:] | .[].tagName' |
+          while read -r old; do gh release delete "$old" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag; done

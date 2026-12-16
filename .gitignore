@@ -1,0 +1,9 @@
+raw/
+out/
+previous/
+build.log
+__pycache__/
+*.pyc
+.DS_Store
+*.pfx
+*.snk
