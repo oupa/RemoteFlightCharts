@@ -25,7 +25,7 @@ Chart format 2 (short keys keep it small; RF GPS's ChartStore also reads format 
    "airports":  [{"id", "i" ICAO or "", "n", "t" type, "la", "lo", "el" ft,
                   "r": [[name, true course, length m, surface]], "f": [[MHz, type, name]]}],
    "navaids":   [{"id", "i" ident, "n", "t" type, "la", "lo", "f" frequency, "u" unit}],
-   "points":    [{"id", "n", "la", "lo", "c" compulsory 0/1}]}
+   "points":    [{"id", "n", "la", "lo", "c" compulsory 0/1, "a" airport ICAO or name, if openAIP links one}]}
 Altitudes are feet with a reference "MSL", "GND" or "STD" (a flight level, ft = FL * 100).
 Airspace outlines are simplified to within SIMPLIFY_M metres (openAIP's US class E areas have a
 point every ~35 m, 67 MB for the US alone) and rounded to 4 decimals (~11 m); points to 5.
@@ -252,9 +252,17 @@ def navaid(n):
             "t": NAV_TYPES.get(n.get("type"), "VOR"), "la": lat, "lo": lon, "f": value, "u": unit}
 
 
-def reporting_point(p):
+def reporting_point(p, airport_labels=None):
+    """airport_labels: openAIP airport _id -> ICAO code or name. Points are named per airport
+    ("SIERRA", "N1"), so the app shows which airport a point belongs to."""
     lat, lon = point(p)
-    return {"id": p["_id"], "n": p.get("name", ""), "la": lat, "lo": lon, "c": 1 if p.get("compulsory") else 0}
+    out = {"id": p["_id"], "n": p.get("name", ""), "la": lat, "lo": lon, "c": 1 if p.get("compulsory") else 0}
+    for ref in p.get("airports") or []:
+        label = (airport_labels or {}).get(ref)
+        if label:
+            out["a"] = label
+            break
+    return out
 
 
 CONVERT = {"airspaces": airspace, "airports": airport, "navaids": navaid, "points": reporting_point}
@@ -264,6 +272,7 @@ def build(raw_dir, out_dir, base_url, previous=None, today=None):
     today = today or datetime.date.today().isoformat()
     os.makedirs(out_dir, exist_ok=True)
     charts = {}
+    labels = {}                                         # airport _id -> ICAO or name, for points
     for kind, convert in CONVERT.items():
         path = os.path.join(raw_dir, kind + ".json")
         if not os.path.exists(path):
@@ -274,12 +283,14 @@ def build(raw_dir, out_dir, base_url, previous=None, today=None):
                 if len(cc) != 2 or not item.get("geometry"):
                     continue
                 try:
-                    v = convert(item)
+                    v = convert(item, labels) if kind == "points" else convert(item)
                 except (KeyError, TypeError, ValueError) as e:
                     print(f"skipped {kind} {item.get('_id')}: {e}", file=sys.stderr)
                     continue
                 if v:
                     charts.setdefault(cc, {k: [] for k in CONVERT})[kind].append(v)
+                    if kind == "airports":
+                        labels[v["id"]] = v["i"] or v["n"]
 
     old = {}
     if previous and os.path.exists(previous):

@@ -42,7 +42,8 @@ NDB = {"_id": "n1", "name": "Lima", "identifier": "L", "type": 2, "country": "CZ
        "geometry": {"type": "Point", "coordinates": [14.3, 50.05]}, "frequency": {"value": "339.000", "unit": 1}}
 VOR = {"_id": "n2", "name": "Vlasim", "identifier": "VLM", "type": 4, "country": "CZ",
        "geometry": {"type": "Point", "coordinates": [14.9, 49.7]}, "frequency": {"value": "114.300", "unit": 2}}
-POINT = {"_id": "r1", "name": "NEPTUN", "compulsory": True, "country": "CZ", "geometry": {"type": "Point", "coordinates": [14.0, 50.3]}}
+POINT = {"_id": "r1", "name": "NEPTUN", "compulsory": True, "country": "CZ", "geometry": {"type": "Point", "coordinates": [14.0, 50.3]},
+         "airports": ["p1"]}
 
 
 class Convert(unittest.TestCase):
@@ -95,6 +96,7 @@ class Convert(unittest.TestCase):
 
     def test_point(self):
         self.assertEqual(charts.reporting_point(POINT), {"id": "r1", "n": "NEPTUN", "la": 50.3, "lo": 14.0, "c": 1})
+        self.assertEqual(charts.reporting_point(POINT, {"p1": "LKPR"})["a"], "LKPR")
 
 
 class Build(unittest.TestCase):
@@ -133,6 +135,7 @@ class Build(unittest.TestCase):
         self.assertEqual(cz["size"], len(json.dumps(chart, ensure_ascii=False, separators=(",", ":")).encode()))
         self.assertEqual((chart["format"], chart["cc"], chart["date"]), (2, "cz", "2026-12-01"))
         self.assertEqual(cz["b"], [49.7, 14.0, 50.3, 14.9])
+        self.assertEqual(chart["points"][0]["a"], "LKPR")                    # linked to its airport
 
     def test_unchanged_country_keeps_date_and_bytes(self):
         first, second = os.path.join(self.tmp.name, "1"), os.path.join(self.tmp.name, "2")
