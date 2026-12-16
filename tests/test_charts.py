@@ -1,5 +1,5 @@
 """python3 -m unittest discover -s tests   (from the repo root; no network, no API key)"""
-import hashlib, io, json, os, sys, tempfile, unittest, urllib.error, zlib
+import hashlib, io, json, math, os, sys, tempfile, unittest, urllib.error, zlib
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -48,7 +48,7 @@ POINT = {"_id": "r1", "name": "NEPTUN", "compulsory": True, "country": "CZ", "ge
 class Convert(unittest.TestCase):
     def test_airspace(self):
         a = charts.airspace(AIRSPACE)
-        self.assertEqual((a["c"], a["k"], a["cl"]), ("CTR", "CTR", "D"))
+        self.assertEqual((a["c"], a["k"], a["cl"]), ("D", "CTR", "D"))      # drawn by its class
         self.assertEqual(a["lo"], [0, "GND"])
         self.assertEqual(a["hi"], [6500, "STD"])
         self.assertEqual(a["p"][0][:4], [50.0, 14.1, 50.0, 14.4])          # lat, lon; repeated point dropped
@@ -61,6 +61,24 @@ class Convert(unittest.TestCase):
         self.assertNotIn("k", a)
         self.assertEqual(a["lo"], [4921, "MSL"])
         self.assertEqual(len(a["p"]), 2)
+
+    def test_category_by_type_without_class(self):
+        a = charts.airspace(dict(AIRSPACE, type=1, icaoClass=8))
+        self.assertEqual((a["c"], a["k"]), ("RESTRICTED", "Restricted"))
+        self.assertNotIn("cl", a)
+        self.assertEqual(charts.airspace(dict(AIRSPACE, type=13, icaoClass=6))["c"], "ATZ")
+
+    def test_simplify_dense_arc(self):
+        # A circle of 2,000 points (radius ~5 km) keeps its shape within 50 m with far fewer points.
+        ring = []
+        for i in range(2001):
+            ang = 2 * math.pi * i / 2000
+            ring += [50.0 + 0.045 * math.sin(ang), 14.0 + 0.07 * math.cos(ang)]
+        out = charts.simplify(ring)
+        self.assertLess(len(out) // 2, 120)
+        self.assertGreater(len(out) // 2, 10)
+        self.assertEqual(out[:2], out[-2:])                                 # still closed
+        self.assertTrue(all(round(v, 4) == v for v in out))
 
     def test_airspace_without_geometry(self):
         self.assertIsNone(charts.airspace(dict(AIRSPACE, geometry={"type": "Polygon", "coordinates": [[[1, 2], [1, 2]]]})))

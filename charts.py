@@ -27,9 +27,13 @@ Chart format 2 (short keys keep it small; RF GPS's ChartStore also reads format 
    "navaids":   [{"id", "i" ident, "n", "t" type, "la", "lo", "f" frequency, "u" unit}],
    "points":    [{"id", "n", "la", "lo", "c" compulsory 0/1}]}
 Altitudes are feet with a reference "MSL", "GND" or "STD" (a flight level, ft = FL * 100).
+Airspace outlines are simplified to within SIMPLIFY_M metres (openAIP's US class E areas have a
+point every ~35 m, 67 MB for the US alone) and rounded to 4 decimals (~11 m); points to 5.
+"c" is the drawing category: the ICAO class letter for CTR/TMA/CTA-type areas with class A-E, else
+the type's category (RESTRICTED, DANGER, ...); "k" keeps the type's name ("CTR", "TMA", ...).
 "id" is openAIP's _id. openAIP data is CC BY-NC 4.0: the app credits openAIP and the data stays free.
 """
-import argparse, datetime, hashlib, json, os, sys, time, urllib.error, urllib.request, zlib
+import argparse, datetime, hashlib, json, math, os, sys, time, urllib.error, urllib.request, zlib
 
 API = os.environ.get("OPENAIP_API_URL", "https://api.core.openaip.net/api")
 KINDS = {"airspaces": "airspaces", "airports": "airports", "navaids": "navaids", "points": "reporting-points"}
@@ -64,6 +68,9 @@ SURFACES = {0: "ASPH", 1: "CONC", 2: "GRAS", 3: "SAND", 4: "WATE", 5: "BITU", 6:
 NAV_TYPES = {0: "DME", 1: "TACAN", 2: "NDB", 3: "VOR", 4: "VOR-DME", 5: "VORTAC", 6: "DVOR",
              7: "DVOR-DME", 8: "DVORTAC"}
 LIMIT_REF = {0: "GND", 1: "MSL", 2: "STD"}
+# Types drawn by their ICAO class when they have one (A-E): Other, CTR, TMA, CTA, military CTR.
+CLASS_TYPES = {0, 4, 7, 26, 36}
+SIMPLIFY_M = 50.0
 
 
 # ---------------------------------------------------------------------------------------- fetch
@@ -114,6 +121,46 @@ def r5(x):
     return round(float(x), 5)
 
 
+def simplify(flat, tol_m=SIMPLIFY_M):
+    """Douglas-Peucker on a closed ring of [lat, lon, lat, lon, ...], in metres on a local plane."""
+    n = len(flat) // 2
+    if n > 4:
+        lat0 = math.radians(sum(flat[0::2]) / n)
+        xs = [flat[2 * i + 1] * 111320.0 * math.cos(lat0) for i in range(n)]
+        ys = [flat[2 * i] * 111320.0 for i in range(n)]
+        keep = [False] * n
+        keep[0] = keep[-1] = True
+        stack, t2 = [(0, n - 1)], tol_m * tol_m
+        while stack:
+            a, b = stack.pop()
+            if b <= a + 1:
+                continue
+            ax, ay = xs[a], ys[a]
+            dx, dy = xs[b] - ax, ys[b] - ay
+            l2 = dx * dx + dy * dy
+            best, bi = -1.0, -1
+            for i in range(a + 1, b):
+                px, py = xs[i] - ax, ys[i] - ay
+                t = 0.0 if l2 == 0 else max(0.0, min(1.0, (px * dx + py * dy) / l2))
+                ex, ey = px - t * dx, py - t * dy
+                d2 = ex * ex + ey * ey
+                if d2 > best:
+                    best, bi = d2, i
+            if best > t2:
+                keep[bi] = True
+                stack += [(a, bi), (bi, b)]
+        kept = [i for i in range(n) if keep[i]]
+        if len(kept) >= 4:
+            flat = [v for i in kept for v in (flat[2 * i], flat[2 * i + 1])]
+    out, last = [], None
+    for i in range(0, len(flat) - 1, 2):
+        p = (round(flat[i], 4), round(flat[i + 1], 4))
+        if p != last:
+            out += p
+            last = p
+    return out
+
+
 def limit(v):
     if not v:
         return [0, "GND"]
@@ -143,6 +190,7 @@ def airspace(a):
             if p != last:
                 flat += p
                 last = p
+        flat = simplify(flat) if len(flat) >= 6 else flat
         if len(flat) >= 6:
             polys.append(flat)
     if not polys:
@@ -150,7 +198,10 @@ def airspace(a):
     lats = [v for p in polys for v in p[0::2]]
     lons = [v for p in polys for v in p[1::2]]
     t, cls = a.get("type", 0), ICAO_CLASS.get(a.get("icaoClass"))
-    category = ASP_CATEGORY.get(t) or cls or "OTHER"
+    if t in CLASS_TYPES and cls in ("A", "B", "C", "D", "E"):
+        category = cls
+    else:
+        category = ASP_CATEGORY.get(t) or cls or "OTHER"
     out = {"id": a["_id"], "n": a.get("name", ""), "c": category, "lo": limit(a.get("lowerLimit")),
            "hi": limit(a.get("upperLimit")), "b": [min(lats), min(lons), max(lats), max(lons)], "p": polys}
     if ASP_TYPES.get(t):

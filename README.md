@@ -19,7 +19,7 @@ downloads it at no charge, and never sells it or its updates. openAIP confirmed 
 
 1. `charts.py fetch` pages through the openAIP Core API (`https://api.core.openaip.net/api`) for
    airspaces, airports, navaids and reporting points worldwide. It waits and retries on HTTP 429.
-2. `charts.py build` groups them by country and writes `<cc>.json.deflate` (raw DEFLATE JSON) and
+2. `charts.py build` groups them by country, simplifies airspace outlines to within 50 m, and writes `<cc>.json.deflate` (raw DEFLATE JSON) and
    `manifest.json`. A country whose content did not change keeps its date and identical bytes.
 3. If anything changed, the files become a new release, marked latest. The last 6 releases are kept.
 
