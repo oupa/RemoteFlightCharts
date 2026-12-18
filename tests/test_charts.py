@@ -65,6 +65,15 @@ class Convert(unittest.TestCase):
         self.assertEqual(len(a["p"][0]), 10)
         self.assertEqual(a["b"], [50.0, 14.1, 50.2, 14.4])
 
+    def test_airspace_frequencies(self):
+        self.assertNotIn("f", charts.airspace(AIRSPACE))                    # none listed: no key
+        a = charts.airspace(dict(AIRSPACE, frequencies=[
+            {"value": "119.700", "unit": 2, "name": "PRAHA DIRECTOR"},
+            {"value": "120.100", "unit": 2, "name": "PRAHA RADAR", "primary": True},
+            {"value": "119.700", "unit": 2, "name": "PRAHA DIRECTOR"},       # duplicate
+            {"value": "", "unit": 2, "name": "NO VALUE"}]))
+        self.assertEqual(a["f"], [["120.100", "PRAHA RADAR"], ["119.700", "PRAHA DIRECTOR"]])
+
     def test_class_by_icao_class_and_metres_and_multipolygon(self):
         a = charts.airspace(CLASS_B)
         self.assertEqual(a["c"], "B")

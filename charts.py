@@ -21,7 +21,8 @@ Chart format 2 (short keys keep it small; RF GPS's ChartStore also reads format 
   {"format": 2, "cc", "source": "openAIP", "date",
    "airspaces": [{"id", "n" name, "c" category, "k" kind name or absent, "cl" ICAO class or absent,
                   "lo": [ft, ref], "hi": [ft, ref], "b": [minLat, minLon, maxLat, maxLon],
-                  "p": [[lat, lon, lat, lon, ...], ...]}],
+                  "p": [[lat, lon, lat, lon, ...], ...],
+                  "f" [[MHz, name], ...] the primary first, only when openAIP lists any}],
    "airports":  [{"id", "i" ICAO or "", "n", "t" type, "la", "lo", "el" ft,
                   "r": [[name, true course, length m, surface, width m, [end, ...]]],
                   "f": [[MHz, type, name]],
@@ -223,6 +224,21 @@ def airspace(a):
         out["k"] = ASP_TYPES[t]
     if cls:
         out["cl"] = cls
+    freqs = airspace_frequencies(a.get("frequencies"))
+    if freqs:
+        out["f"] = freqs
+    return out
+
+
+def airspace_frequencies(fs):
+    """[[MHz, name], ...] with the primary first, then openAIP's order; duplicates dropped."""
+    out, seen = [], set()
+    for f in sorted(fs or [], key=lambda f: not f.get("primary")):
+        v = (f.get("value") or "").strip()
+        name = (f.get("name") or "").strip()
+        if v and (v, name) not in seen:
+            seen.add((v, name))
+            out.append([v, name])
     return out
 
 
@@ -402,6 +418,9 @@ def build(raw_dir, out_dir, base_url, previous=None, today=None):
     with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, ensure_ascii=False, indent=1)
     total = sum(c["bytes"] for c in countries)
+    spaces = [a for c in charts.values() for a in c["airspaces"]]
+    with_f = sum(1 for a in spaces if a.get("f"))
+    print(f"airspaces with frequencies: {with_f} of {len(spaces)}")
     print(f"{len(countries)} countries, {total / 1e6:.1f} MB compressed, changed: {changed}")
     return changed
 

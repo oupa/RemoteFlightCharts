@@ -21,8 +21,10 @@ downloads it at no charge, and never sells it or its updates. openAIP confirmed 
    airspaces, airports, navaids and reporting points worldwide. It waits and retries on HTTP 429.
 2. `charts.py build` groups them by country, simplifies airspace outlines to within 50 m, keeps each
    runway direction's threshold, declared distances, ILS, lights, PAPI and circuit side (since
-   2026-12-18; the first four runway fields are unchanged, so older apps read the files), and writes `<cc>.json.deflate` (raw DEFLATE JSON) and
-   `manifest.json`. A country whose content did not change keeps its date and identical bytes.
+   2026-12-18; the first four runway fields are unchanged, so older apps read the files) and the
+   airspaces' frequencies (since 2026-12-19, a new optional key), and writes `<cc>.json.deflate`
+   (raw DEFLATE JSON) and `manifest.json`. A country whose content did not change keeps its date
+   and identical bytes. It prints how many airspaces have frequencies.
 3. If anything changed, the files become a new release, marked latest. The last 6 releases are kept.
 
 The app reads `releases/latest/download/manifest.json` and downloads only the countries the user
