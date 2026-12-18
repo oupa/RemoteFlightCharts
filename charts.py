@@ -23,7 +23,17 @@ Chart format 2 (short keys keep it small; RF GPS's ChartStore also reads format 
                   "lo": [ft, ref], "hi": [ft, ref], "b": [minLat, minLon, maxLat, maxLon],
                   "p": [[lat, lon, lat, lon, ...], ...]}],
    "airports":  [{"id", "i" ICAO or "", "n", "t" type, "la", "lo", "el" ft,
-                  "r": [[name, true course, length m, surface]], "f": [[MHz, type, name]]}],
+                  "r": [[name, true course, length m, surface, width m, [end, ...]]],
+                  "f": [[MHz, type, name]],
+                  and only when set: "ia" IATA, "md" magnetic declination (east +), "tt" ["VFR", "IFR"],
+                  "pp" 1 PPR, "pv" 1 private, "sk" 1 skydiving, "wi" 1 winch only,
+                  "fu" ["AVGAS", "JET A1", ...], "rm" remarks (at most REMARKS_MAX characters)}],
+     a runway end (one per direction; the first four "r" fields are all format 2's first release had,
+     so older apps read the new files): {"d" designator, "h" true heading, and when known:
+     "la", "lo" threshold, "el" threshold ft, "ds" [TORA, TODA, ASDA, LDA] m (0 unknown),
+     "ap" [[ILS/LOC/LDA/L/DME/GP, ident, frequency]], "li" lighting ["ALS", "EDGE", ...],
+     "va" ["PAPI", ...], "tc" "L"/"R" (traffic circuit: the direction of the turns), "m" 1 main runway,
+     "x" "LDG" landing only / "TO" take-off only}
    "navaids":   [{"id", "i" ident, "n", "t" type, "la", "lo", "f" frequency, "u" unit}],
    "points":    [{"id", "n", "la", "lo", "c" compulsory 0/1, "a" airport ICAO or name, if openAIP links one}]}
 Altitudes are feet with a reference "MSL", "GND" or "STD" (a flight level, ft = FL * 100).
@@ -68,6 +78,11 @@ SURFACES = {0: "ASPH", 1: "CONC", 2: "GRAS", 3: "SAND", 4: "WATE", 5: "BITU", 6:
 NAV_TYPES = {0: "DME", 1: "TACAN", 2: "NDB", 3: "VOR", 4: "VOR-DME", 5: "VORTAC", 6: "DVOR",
              7: "DVOR-DME", 8: "DVORTAC"}
 LIMIT_REF = {0: "GND", 1: "MSL", 2: "STD"}
+APPROACH_AIDS = {0: "ILS", 1: "LOC", 2: "LDA", 3: "L", 4: "DME", 5: "GP"}
+LIGHTS = {0: "REIL", 1: "END", 2: "EDGE", 3: "CL", 4: "TDZ", 5: "TWY-OFF", 6: "TWY-ON", 7: "LAHSO", 8: "ALS", 9: "THR"}
+VISUAL_AIDS = {0: "VASI", 1: "PAPI", 2: "TRI-VASI", 3: "PVASI", 4: "AOES"}
+FUELS = {0: "SUPER PLUS", 1: "AVGAS", 2: "JET A", 3: "JET A1", 4: "JET B", 5: "DIESEL", 6: "AVGAS UL91"}
+REMARKS_MAX = 300
 # Types drawn by their ICAO class when they have one (A-E): Other, CTR, TMA, CTA, military CTR.
 CLASS_TYPES = {0, 4, 7, 26, 36}
 SIMPLIFY_M = 50.0
@@ -211,23 +226,64 @@ def airspace(a):
     return out
 
 
+def metres(v):
+    return int((v or {}).get("value") or 0)
+
+
+def runway_end(r):
+    """One runway direction: what a pilot looks up for it (threshold, distances, ILS, lights)."""
+    end = {"d": r["designator"], "h": int(r.get("trueHeading", 0))}
+    thr = r.get("thresholdLocation") or {}
+    coords = (thr.get("geometry") or {}).get("coordinates")
+    if coords and len(coords) >= 2:
+        end["la"], end["lo"] = r5(coords[1]), r5(coords[0])
+        if (thr.get("elevation") or {}).get("value") is not None:
+            end["el"] = int(round(thr["elevation"]["value"] * M_TO_FT))
+    dd = r.get("declaredDistance") or {}
+    ds = [metres(dd.get(k)) for k in ("tora", "toda", "asda", "lda")]
+    if any(ds):
+        end["ds"] = ds
+    aids = [[APPROACH_AIDS[a["type"]], a.get("identifier", ""), (a.get("frequency") or {}).get("value", "")]
+            for a in r.get("instrumentApproachAids") or [] if a.get("type") in APPROACH_AIDS]
+    if aids:
+        end["ap"] = aids
+    lights = [LIGHTS[x] for x in r.get("lightingSystem") or [] if x in LIGHTS]
+    if lights:
+        end["li"] = lights
+    visual = [VISUAL_AIDS[x] for x in r.get("visualApproachAids") or [] if x in VISUAL_AIDS]
+    if visual:
+        end["va"] = visual
+    turn = {0: "R", 1: "L"}.get(r.get("turnDirection"))
+    if turn:
+        end["tc"] = turn
+    if r.get("mainRunway"):
+        end["m"] = 1
+    if r.get("landingOnly"):
+        end["x"] = "LDG"
+    elif r.get("takeOffOnly"):
+        end["x"] = "TO"
+    return end
+
+
 def runways(rwys):
-    """openAIP lists each runway direction; pair reciprocals into one "03/21" entry."""
+    """openAIP lists each runway direction; pair reciprocals into one "03/21" entry, with both ends."""
     out, used = [], set()
     live = [r for r in rwys or [] if r.get("operations", 0) == 0 and r.get("designator")]
     for i, r in enumerate(live):
         if i in used:
             continue
-        name, heading = r["designator"], r.get("trueHeading", 0)
+        name, heading, ends = r["designator"], r.get("trueHeading", 0), [r]
         for j in range(i + 1, len(live)):
             o = live[j]
             if j not in used and abs((o.get("trueHeading", 0) - heading) % 360 - 180) <= 10:
                 used.add(j)
                 name = f"{name}/{o['designator']}"
+                ends.append(o)
                 break
-        length = (r.get("dimension") or {}).get("length", {}).get("value", 0)
+        dim = r.get("dimension") or {}
         surface = SURFACES.get(((r.get("surface") or {}).get("mainComposite")), "")
-        out.append([name, int(heading), int(length), surface])
+        out.append([name, int(heading), metres(dim.get("length")), surface, metres(dim.get("width")),
+                    [runway_end(e) for e in ends]])
     return out
 
 
@@ -236,9 +292,26 @@ def airport(a):
     elev = (a.get("elevation") or {}).get("value", 0) * M_TO_FT
     freqs = [[f.get("value", ""), FREQ_TYPES.get(f.get("type"), "OTHER"), f.get("name", "")]
              for f in a.get("frequencies") or [] if f.get("value")]
-    return {"id": a["_id"], "i": a.get("icaoCode", ""), "n": a.get("name", ""),
-            "t": APT_TYPES.get(a.get("type"), "APT"), "la": lat, "lo": lon, "el": int(round(elev)),
-            "r": runways(a.get("runways")), "f": freqs}
+    out = {"id": a["_id"], "i": a.get("icaoCode", ""), "n": a.get("name", ""),
+           "t": APT_TYPES.get(a.get("type"), "APT"), "la": lat, "lo": lon, "el": int(round(elev)),
+           "r": runways(a.get("runways")), "f": freqs}
+    if a.get("iataCode"):
+        out["ia"] = a["iataCode"]
+    if isinstance(a.get("magneticDeclination"), (int, float)):
+        out["md"] = round(float(a["magneticDeclination"]), 1)
+    traffic = [{0: "VFR", 1: "IFR"}[t] for t in a.get("trafficType") or [] if t in (0, 1)]
+    if traffic:
+        out["tt"] = traffic
+    for key, field in (("pp", "ppr"), ("pv", "private"), ("sk", "skydiveActivity"), ("wi", "winchOnly")):
+        if a.get(field):
+            out[key] = 1
+    fuels = [FUELS[f] for f in (a.get("services") or {}).get("fuelTypes") or [] if f in FUELS]
+    if fuels:
+        out["fu"] = fuels
+    remarks = " ".join((a.get("remarks") or "").split())
+    if remarks:
+        out["rm"] = remarks if len(remarks) <= REMARKS_MAX else remarks[:REMARKS_MAX - 1].rstrip() + "…"
+    return out
 
 
 def navaid(n):

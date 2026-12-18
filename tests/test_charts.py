@@ -28,14 +28,23 @@ CLASS_B = {"_id": "a2", "name": "LAS VEGAS CLASS B", "type": 0, "icaoClass": 1, 
 AIRPORT = {"_id": "p1", "name": "Praha Ruzyne", "icaoCode": "LKPR", "type": 3, "country": "CZ",
            "geometry": {"type": "Point", "coordinates": [14.26, 50.1]},
            "elevation": {"value": 380, "unit": 0, "referenceDatum": 1},
-           "runways": [{"designator": "06", "trueHeading": 63, "operations": 0, "dimension": {"length": {"value": 3715, "unit": 0}},
-                        "surface": {"mainComposite": 0}},
-                       {"designator": "24", "trueHeading": 243, "operations": 0, "dimension": {"length": {"value": 3715, "unit": 0}},
+           "runways": [{"designator": "06", "trueHeading": 63, "operations": 0, "mainRunway": True, "turnDirection": 1,
+                        "dimension": {"length": {"value": 3715, "unit": 0}, "width": {"value": 45, "unit": 0}},
+                        "surface": {"mainComposite": 0},
+                        "thresholdLocation": {"geometry": {"type": "Point", "coordinates": [14.237941, 50.093412]},
+                                              "elevation": {"value": 371, "unit": 0, "referenceDatum": 1}},
+                        "declaredDistance": {"tora": {"value": 3715, "unit": 0}, "lda": {"value": 3500, "unit": 0}},
+                        "lightingSystem": [8, 2, 3], "visualApproachAids": [1],
+                        "instrumentApproachAids": [{"identifier": "IRV", "type": 0, "frequency": {"value": "109.500", "unit": 2}}]},
+                       {"designator": "24", "trueHeading": 243, "operations": 0, "turnDirection": 2, "landingOnly": True,
+                        "dimension": {"length": {"value": 3715, "unit": 0}},
                         "surface": {"mainComposite": 0}},
                        {"designator": "04", "trueHeading": 42, "operations": 2, "dimension": {"length": {"value": 2000, "unit": 0}},
                         "surface": {"mainComposite": 1}},
                        {"designator": "12", "trueHeading": 124, "operations": 0, "dimension": {"length": {"value": 3250, "unit": 0}},
                         "surface": {"mainComposite": 1}}],
+           "iataCode": "PRG", "magneticDeclination": 5.04, "trafficType": [0, 1], "ppr": False, "private": False,
+           "services": {"fuelTypes": [1, 3, 9]}, "remarks": "  Slot   required.\n" + "x" * 400,
            "frequencies": [{"value": "118.100", "unit": 2, "type": 14, "name": "PRAHA TOWER", "primary": True},
                            {"value": "", "unit": 2, "type": 9}]}
 NDB = {"_id": "n1", "name": "Lima", "identifier": "L", "type": 2, "country": "CZ",
@@ -87,8 +96,22 @@ class Convert(unittest.TestCase):
     def test_airport(self):
         p = charts.airport(AIRPORT)
         self.assertEqual((p["i"], p["t"], p["la"], p["lo"], p["el"]), ("LKPR", "INTL_APT", 50.1, 14.26, 1247))
-        self.assertEqual(p["r"], [["06/24", 63, 3715, "ASPH"], ["12", 124, 3250, "CONC"]])   # closed 04 left out
+        # Closed 04 left out; the first four fields are those of the first format 2 release.
+        self.assertEqual([r[:4] for r in p["r"]], [["06/24", 63, 3715, "ASPH"], ["12", 124, 3250, "CONC"]])
         self.assertEqual(p["f"], [["118.100", "TOWER", "PRAHA TOWER"]])
+        self.assertEqual((p["ia"], p["md"], p["tt"], p["fu"]), ("PRG", 5.0, ["VFR", "IFR"], ["AVGAS", "JET A1"]))
+        self.assertNotIn("pp", p)
+        self.assertTrue(p["rm"].startswith("Slot required. xxx") and len(p["rm"]) == charts.REMARKS_MAX)
+
+    def test_runway_ends(self):
+        r06_24, r12 = charts.airport(AIRPORT)["r"]
+        self.assertEqual(r06_24[4], 45)
+        e06, e24 = r06_24[5]
+        self.assertEqual(e06, {"d": "06", "h": 63, "la": 50.09341, "lo": 14.23794, "el": 1217, "ds": [3715, 0, 0, 3500],
+                               "ap": [["ILS", "IRV", "109.500"]], "li": ["ALS", "EDGE", "CL"], "va": ["PAPI"],
+                               "tc": "L", "m": 1})
+        self.assertEqual(e24, {"d": "24", "h": 243, "x": "LDG"})          # "both ways" circuit: no "tc"
+        self.assertEqual((r12[4], [e["d"] for e in r12[5]]), (0, ["12"]))   # one-way, no width given
 
     def test_navaids(self):
         self.assertEqual((charts.navaid(NDB)["f"], charts.navaid(NDB)["u"], charts.navaid(NDB)["t"]), ("339", "kHz", "NDB"))
