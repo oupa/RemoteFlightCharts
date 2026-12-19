@@ -63,7 +63,7 @@ jobs:
           gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --latest \
             --title "Charts $(date -u +%Y-%m-%d)" \
-            --notes "openAIP data (www.openaip.net), CC BY-NC 4.0. $(tail -1 build.log)" \
+            --notes "openAIP data (www.openaip.net), CC BY-NC 4.0. Runway positions openAIP lacks: OurAirports (public domain). $(tail -1 build.log)" \
             out/manifest.json out/*.json.deflate
 
       - name: Keep the last 6 releases

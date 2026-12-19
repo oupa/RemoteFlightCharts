@@ -191,6 +191,75 @@ class Build(unittest.TestCase):
                          read(os.path.join(second, "us.json.deflate")))
 
 
+OA_AIRPORTS = """id,ident,type,name,latitude_deg,longitude_deg,iso_country,gps_code,icao_code
+1,LKPR,large_airport,Prague,50.1008,14.26,CZ,LKPR,LKPR
+2,CZ-0001,small_airport,Far away,49.0,16.0,CZ,,
+"""
+# 06/24 from openAIP's 06 threshold to 3715 m along 063°; 12/30 3250 m along 124°; 04/22 closed in openAIP.
+OA_RUNWAYS = """id,airport_ref,airport_ident,length_ft,closed,le_ident,le_latitude_deg,le_longitude_deg,le_elevation_ft,he_ident,he_latitude_deg,he_longitude_deg,he_elevation_ft
+1,1,LKPR,12188,0,06,50.0934,14.2379,1217,24,50.1086,14.2822,1158
+2,1,LKPR,10663,0,12,50.1095,14.2441,1165,30,50.0931,14.2786,1240
+3,1,LKPR,6562,0,04,50.09,14.25,,22,50.10,14.26,
+"""
+
+
+class RunwayPositions(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.raw = self.tmp.name
+        for name, text in (("airports", OA_AIRPORTS), ("runways", OA_RUNWAYS)):
+            with open(os.path.join(self.raw, f"ourairports-{name}.csv"), "w") as fh:
+                fh.write(text)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_fills_only_missing_ends(self):
+        ends = charts.RunwayEnds(self.raw)
+        apt = charts.airport(AIRPORT)
+        ends.place(apt)
+        r0624, r12 = apt["r"]
+        e06, e24 = r0624[5]
+        self.assertEqual((e06["la"], e06["lo"], e06.get("pe")), (50.09341, 14.23794, None))   # openAIP's kept
+        self.assertEqual((e24["la"], e24["lo"], e24["pe"], e24["el"]), (50.1086, 14.2822, 1, 1158))
+        # openAIP lists only 12: it gets its end, by the designator.
+        self.assertEqual(len(r12[5]), 1)
+        self.assertEqual((r12[5][0]["la"], r12[5][0]["lo"], r12[5][0]["pe"]), (50.1095, 14.2441, 1))
+        self.assertEqual((ends.placed, ends.missing), (2, 2))
+
+    def test_by_position_without_code(self):
+        ends = charts.RunwayEnds(self.raw)
+        apt = charts.airport(dict(AIRPORT, icaoCode=""))
+        ends.place(apt)
+        self.assertEqual(apt["r"][0][5][1]["pe"], 1)
+
+    def test_rejects_wrong_length_heading_or_distance(self):
+        ends = charts.RunwayEnds(self.raw)
+        short = json.loads(json.dumps(AIRPORT))
+        short["runways"][3]["dimension"]["length"]["value"] = 1200          # OurAirports says 3250 m
+        apt = charts.airport(short)
+        ends.place(apt)
+        self.assertNotIn("la", apt["r"][1][5][0])
+        turned = json.loads(json.dumps(AIRPORT))
+        turned["runways"][3]["trueHeading"] = 160                           # 36° off the ends
+        apt = charts.airport(turned)
+        ends.place(apt)
+        self.assertNotIn("la", apt["r"][1][5][0])
+        far = charts.airport(dict(AIRPORT, icaoCode="", geometry={"type": "Point", "coordinates": [14.6, 50.3]}))
+        ends.place(far)
+        self.assertNotIn("la", far["r"][0][5][1])
+
+    def test_without_files_nothing_changes(self):
+        with tempfile.TemporaryDirectory() as empty:
+            ends = charts.RunwayEnds(empty)
+            apt = charts.airport(AIRPORT)
+            ends.place(apt)
+            self.assertEqual(apt, charts.airport(AIRPORT))
+
+    def test_designator(self):
+        self.assertEqual([charts._designator(d) for d in ("06", "6", "06L", "36R", "H1", "")], ["6", "6", "6L", "36R", "", ""])
+
+
 class Fetch(unittest.TestCase):
     def test_pages_and_retries_on_429(self):
         pages = {1: {"items": [{"_id": "1"}], "page": 1, "totalPages": 2, "nextPage": 2},

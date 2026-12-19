@@ -7,7 +7,10 @@
 
 fetch pages through the openAIP Core API (https://api.core.openaip.net/api) for airspaces,
 airports, navaids and reporting points, the whole world at once, and saves raw/<kind>.json.
-It waits and retries on HTTP 429 (rate limit) and on 5xx answers, as openAIP asks.
+It waits and retries on HTTP 429 (rate limit) and on 5xx answers, as openAIP asks. It also
+saves OurAirports' airports and runways (raw/ourairports-airports.csv, -runways.csv; public
+domain, https://ourairports.com/data/): openAIP rarely has runway threshold positions outside
+the US, so build takes the runway ends from OurAirports where openAIP has none (place_runways).
 
 build groups the items by country and writes, per country:
   out/<cc>.json.deflate   the chart (format 2 below), raw DEFLATE, which iOS reads with
@@ -31,7 +34,8 @@ Chart format 2 (short keys keep it small; RF GPS's ChartStore also reads format 
                   "fu" ["AVGAS", "JET A1", ...], "rm" remarks (at most REMARKS_MAX characters)}],
      a runway end (one per direction; the first four "r" fields are all format 2's first release had,
      so older apps read the new files): {"d" designator, "h" true heading, and when known:
-     "la", "lo" threshold, "el" threshold ft, "ds" [TORA, TODA, ASDA, LDA] m (0 unknown),
+     "la", "lo" threshold, "el" threshold ft (from openAIP; where it has none, OurAirports' runway end,
+     marked "pe" 1), "ds" [TORA, TODA, ASDA, LDA] m (0 unknown),
      "ap" [[ILS/LOC/LDA/L/DME/GP, ident, frequency]], "li" lighting ["ALS", "EDGE", ...],
      "va" ["PAPI", ...], "tc" "L"/"R" (traffic circuit: the direction of the turns), "m" 1 main runway,
      "x" "LDG" landing only / "TO" take-off only}
@@ -44,7 +48,7 @@ point every ~35 m, 67 MB for the US alone) and rounded to 4 decimals (~11 m); po
 the type's category (RESTRICTED, DANGER, ...); "k" keeps the type's name ("CTR", "TMA", ...).
 "id" is openAIP's _id. openAIP data is CC BY-NC 4.0: the app credits openAIP and the data stays free.
 """
-import argparse, datetime, hashlib, json, math, os, re, sys, time, urllib.error, urllib.request, zlib
+import argparse, csv, datetime, hashlib, json, math, os, re, sys, time, urllib.error, urllib.request, zlib
 
 API = os.environ.get("OPENAIP_API_URL", "https://api.core.openaip.net/api")
 KINDS = {"airspaces": "airspaces", "airports": "airports", "navaids": "navaids", "points": "reporting-points"}
@@ -129,6 +133,145 @@ def fetch(raw_dir, key, limit=1000, pause=0.5):
             time.sleep(pause)
         with open(os.path.join(raw_dir, kind + ".json"), "w", encoding="utf-8") as fh:
             json.dump(items, fh, ensure_ascii=False)
+
+
+OURAIRPORTS = os.environ.get("OURAIRPORTS_URL", "https://davidmegginson.github.io/ourairports-data")
+
+
+def fetch_ourairports(raw_dir):
+    """OurAirports' airports and runways, for the runway ends openAIP lacks. Optional: a failed
+    download leaves the charts as openAIP has them."""
+    os.makedirs(raw_dir, exist_ok=True)
+    for name in ("airports", "runways"):
+        url, path = f"{OURAIRPORTS}/{name}.csv", os.path.join(raw_dir, f"ourairports-{name}.csv")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "RemoteFlightCharts/1"})
+            with urllib.request.urlopen(req, timeout=120) as r, open(path, "wb") as fh:
+                fh.write(r.read())
+            print(f"ourairports {name}: {os.path.getsize(path)} bytes")
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            print(f"ourairports {name}: not downloaded ({e}); runways keep openAIP's positions", file=sys.stderr)
+            if os.path.exists(path):
+                os.remove(path)
+
+
+# ---------------------------------------------------------------------------------------- runway ends
+
+def _designator(d):
+    """'06L' and '6L' alike; '' for something that is not a runway number."""
+    m = re.fullmatch(r"0*(\d{1,2})([LCR]?)", (d or "").strip().upper())
+    return f"{int(m.group(1))}{m.group(2)}" if m else ""
+
+
+def _metres_apart(lat1, lon1, lat2, lon2):
+    k = math.cos(math.radians((lat1 + lat2) / 2))
+    return math.hypot((lat2 - lat1) * 110_540, (lon2 - lon1) * 111_320 * k)
+
+
+def _bearing(lat1, lon1, lat2, lon2):
+    k = math.cos(math.radians((lat1 + lat2) / 2))
+    return math.degrees(math.atan2((lon2 - lon1) * k, lat2 - lat1)) % 360
+
+
+def _angle(a, b):
+    return abs((a - b + 180) % 360 - 180)
+
+
+class RunwayEnds:
+    """OurAirports' runways that have both ends, found by airport code or by position."""
+    CELL = 0.1                                          # degrees, for the position lookup
+
+    def __init__(self, raw_dir):
+        self.by_code, self.cells, self.placed, self.missing = {}, {}, 0, 0
+        apath = os.path.join(raw_dir, "ourairports-airports.csv")
+        rpath = os.path.join(raw_dir, "ourairports-runways.csv")
+        if not (os.path.exists(apath) and os.path.exists(rpath)):
+            return
+        rwys = {}
+        with open(rpath, encoding="utf-8", newline="") as fh:
+            for r in csv.DictReader(fh):
+                try:
+                    if r.get("closed") == "1":
+                        continue
+                    le = (float(r["le_latitude_deg"]), float(r["le_longitude_deg"]))
+                    he = (float(r["he_latitude_deg"]), float(r["he_longitude_deg"]))
+                except (KeyError, ValueError):
+                    continue
+                elev = {}
+                for side in ("le", "he"):
+                    try:
+                        elev[side] = int(round(float(r[f"{side}_elevation_ft"])))
+                    except (KeyError, ValueError):
+                        pass
+                rwys.setdefault(r.get("airport_ident", ""), []).append(
+                    {"le": _designator(r.get("le_ident")), "he": _designator(r.get("he_ident")),
+                     "le_at": le, "he_at": he, "elev": elev})
+        with open(apath, encoding="utf-8", newline="") as fh:
+            for a in csv.DictReader(fh):
+                ends = rwys.get(a.get("ident", ""))
+                if not ends:
+                    continue
+                try:
+                    lat, lon = float(a["latitude_deg"]), float(a["longitude_deg"])
+                except (KeyError, ValueError):
+                    continue
+                entry = {"at": (lat, lon), "runways": ends}
+                for key in ("ident", "gps_code", "icao_code"):
+                    code = (a.get(key) or "").strip().upper()
+                    if len(code) == 4 and code.isalnum():
+                        self.by_code.setdefault(code, entry)
+                cell = (int(lat // self.CELL), int(lon // self.CELL))
+                self.cells.setdefault(cell, []).append(entry)
+
+    def _near(self, lat, lon, within_m):
+        best, best_d = None, within_m
+        cy, cx = int(lat // self.CELL), int(lon // self.CELL)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                for e in self.cells.get((cy + dy, cx + dx), ()):
+                    d = _metres_apart(lat, lon, *e["at"])
+                    if d < best_d:
+                        best, best_d = e, d
+        return best
+
+    def place(self, apt):
+        """Gives the runway ends of a converted airport ("r") OurAirports' positions where openAIP has
+        none. Only when the airport is within 5 km, the designators match, the ends lie along the
+        runway's heading (15°) and are as far apart as its length (20 %, at least 150 m)."""
+        todo = [r for r in apt.get("r", []) if any("la" not in e for e in r[5])]
+        if not todo or not self.cells:
+            return
+        self.missing += len(todo)
+        cand = self.by_code.get((apt.get("i") or "").upper())
+        if cand is None or _metres_apart(apt["la"], apt["lo"], *cand["at"]) > 5000:
+            cand = self._near(apt["la"], apt["lo"], 3000)
+        if cand is None:
+            return
+        for r in todo:
+            names = [_designator(e["d"]) for e in r[5]]
+            for o in cand["runways"]:
+                if not all(names) or len(set(names)) != len(names) or not set(names) <= {o["le"], o["he"]}:
+                    continue
+                at = {o["le"]: o["le_at"], o["he"]: o["he_at"]}
+                length = _metres_apart(*o["le_at"], *o["he_at"])
+                if r[2] and abs(length - r[2]) > max(150, 0.2 * r[2]):
+                    break
+                ok = True
+                for e, n in zip(r[5], names):
+                    other = next((at[m] for m in at if m != n), None)
+                    if other is None or _angle(_bearing(*at[n], *other), e["h"]) > 15:
+                        ok = False
+                if not ok:
+                    break
+                for e, n in zip(r[5], names):
+                    if "la" not in e:
+                        e["la"], e["lo"] = r5(at[n][0]), r5(at[n][1])
+                        e["pe"] = 1
+                        side = "le" if n == o["le"] else "he"
+                        if "el" not in e and side in o["elev"]:
+                            e["el"] = o["elev"][side]
+                self.placed += 1
+                break
 
 
 # ---------------------------------------------------------------------------------------- build
@@ -386,6 +529,7 @@ def build(raw_dir, out_dir, base_url, previous=None, today=None):
     os.makedirs(out_dir, exist_ok=True)
     charts = {}
     labels = {}                                         # airport _id -> ICAO or name, for points
+    ends = RunwayEnds(raw_dir)
     for kind, convert in CONVERT.items():
         path = os.path.join(raw_dir, kind + ".json")
         if not os.path.exists(path):
@@ -404,6 +548,7 @@ def build(raw_dir, out_dir, base_url, previous=None, today=None):
                     charts.setdefault(cc, {k: [] for k in CONVERT})[kind].append(v)
                     if kind == "airports":
                         labels[v["id"]] = v["i"] or v["n"]
+                        ends.place(v)
 
     old = {}
     if previous and os.path.exists(previous):
@@ -445,6 +590,7 @@ def build(raw_dir, out_dir, base_url, previous=None, today=None):
     spaces = [a for c in charts.values() for a in c["airspaces"]]
     with_f = sum(1 for a in spaces if a.get("f"))
     print(f"airspaces with frequencies: {with_f} of {len(spaces)}")
+    print(f"runways placed from OurAirports: {ends.placed} of {ends.missing} without openAIP thresholds")
     if ODD_FREQUENCIES:
         print(f"airspace frequency entries skipped: {SKIPPED_FREQUENCIES[0]}, e.g. {ODD_FREQUENCIES!r}"[:600])
     print(f"{len(countries)} countries, {total / 1e6:.1f} MB compressed, changed: {changed}")
@@ -464,11 +610,13 @@ def main():
         raise SystemExit("set OPENAIP_API_KEY (openaip.net, profile, API Clients)")
     if a.command == "fetch":
         fetch(a.dirs[0], key)
+        fetch_ourairports(a.dirs[0])
     elif a.command == "build":
         build(a.dirs[0], a.dirs[1], a.base_url, a.previous, a.date)
     else:
         raw = os.path.join(a.dirs[0], "raw")
         fetch(raw, key)
+        fetch_ourairports(raw)
         build(raw, a.dirs[0], a.base_url, a.previous, a.date)
 
 
