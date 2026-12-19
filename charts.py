@@ -44,7 +44,7 @@ point every ~35 m, 67 MB for the US alone) and rounded to 4 decimals (~11 m); po
 the type's category (RESTRICTED, DANGER, ...); "k" keeps the type's name ("CTR", "TMA", ...).
 "id" is openAIP's _id. openAIP data is CC BY-NC 4.0: the app credits openAIP and the data stays free.
 """
-import argparse, datetime, hashlib, json, math, os, sys, time, urllib.error, urllib.request, zlib
+import argparse, datetime, hashlib, json, math, os, re, sys, time, urllib.error, urllib.request, zlib
 
 API = os.environ.get("OPENAIP_API_URL", "https://api.core.openaip.net/api")
 KINDS = {"airspaces": "airspaces", "airports": "airports", "navaids": "navaids", "points": "reporting-points"}
@@ -230,12 +230,26 @@ def airspace(a):
     return out
 
 
+FREQ_RE = re.compile(r"^\d{3}\.\d{1,3}$")
+ODD_FREQUENCIES = []          # a few entries of an unexpected shape, printed by build for a look
+
+
 def airspace_frequencies(fs):
-    """[[MHz, name], ...] with the primary first, then openAIP's order; duplicates dropped."""
+    """[[MHz, name], ...] with the primary first, then openAIP's order; duplicates dropped.
+    openAIP's schema has objects {"value", "unit", "name", "primary", "remarks"}; a bare
+    frequency string is taken as one without a name, anything else is skipped."""
+    entries = []
+    for f in fs if isinstance(fs, list) else []:
+        if isinstance(f, dict):
+            entries.append(f)
+        elif isinstance(f, str) and FREQ_RE.match(f.strip()):
+            entries.append({"value": f.strip()})
+        elif len(ODD_FREQUENCIES) < 5:
+            ODD_FREQUENCIES.append(f)
     out, seen = [], set()
-    for f in sorted(fs or [], key=lambda f: not f.get("primary")):
-        v = (f.get("value") or "").strip()
-        name = (f.get("name") or "").strip()
+    for f in sorted(entries, key=lambda f: not f.get("primary")):
+        v = str(f.get("value") or "").strip()
+        name = str(f.get("name") or "").strip()
         if v and (v, name) not in seen:
             seen.add((v, name))
             out.append([v, name])
@@ -373,7 +387,7 @@ def build(raw_dir, out_dir, base_url, previous=None, today=None):
                     continue
                 try:
                     v = convert(item, labels) if kind == "points" else convert(item)
-                except (KeyError, TypeError, ValueError) as e:
+                except (KeyError, TypeError, ValueError, AttributeError) as e:
                     print(f"skipped {kind} {item.get('_id')}: {e}", file=sys.stderr)
                     continue
                 if v:
@@ -421,6 +435,8 @@ def build(raw_dir, out_dir, base_url, previous=None, today=None):
     spaces = [a for c in charts.values() for a in c["airspaces"]]
     with_f = sum(1 for a in spaces if a.get("f"))
     print(f"airspaces with frequencies: {with_f} of {len(spaces)}")
+    if ODD_FREQUENCIES:
+        print(f"airspace frequency entries skipped, e.g. {ODD_FREQUENCIES!r}"[:600])
     print(f"{len(countries)} countries, {total / 1e6:.1f} MB compressed, changed: {changed}")
     return changed
 

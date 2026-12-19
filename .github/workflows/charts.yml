@@ -46,6 +46,7 @@ jobs:
         env:
           OPENAIP_API_KEY: ${{ secrets.OPENAIP_API_KEY }}
         run: |
+          set -o pipefail      # a failed build fails the step (the output goes through tee)
           TAG="charts-$(date -u +%Y-%m-%d)"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           PREV=""
@@ -57,6 +58,8 @@ jobs:
         if: steps.build.outputs.changed != '0' || inputs.force
         run: |
           TAG="${{ steps.build.outputs.tag }}"
+          # Never replace a release with nothing: the build must have written every file.
+          [ -f out/manifest.json ] && ls out/*.json.deflate > /dev/null || { echo "no build output"; exit 1; }
           gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --latest \
             --title "Charts $(date -u +%Y-%m-%d)" \
