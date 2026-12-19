@@ -77,6 +77,11 @@ class Convert(unittest.TestCase):
         a = charts.airspace(dict(AIRSPACE, frequencies=["126.100", "60085dd4268e90000eb327ce", 7]))
         self.assertEqual(a["f"], [["126.100", ""]])
         self.assertNotIn("f", charts.airspace(dict(AIRSPACE, frequencies="126.100")))
+        # An object written out as a JSON string, as openAIP sends some.
+        a = charts.airspace(dict(AIRSPACE, frequencies=[
+            '{ "value": "129.900", "unit": 2 }',
+            '{ "value": "123.625", "primary": true, "unit": 2, "name": "WIEN RADAR", "_id": { "$oid": "6841d89b41b06db84bc7fe98" } }']))
+        self.assertEqual(a["f"], [["123.625", "WIEN RADAR"], ["129.900", ""]])
 
     def test_class_by_icao_class_and_metres_and_multipolygon(self):
         a = charts.airspace(CLASS_B)

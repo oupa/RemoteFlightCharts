@@ -232,20 +232,30 @@ def airspace(a):
 
 FREQ_RE = re.compile(r"^\d{3}\.\d{1,3}$")
 ODD_FREQUENCIES = []          # a few entries of an unexpected shape, printed by build for a look
+SKIPPED_FREQUENCIES = [0]     # how many entries were skipped
 
 
 def airspace_frequencies(fs):
     """[[MHz, name], ...] with the primary first, then openAIP's order; duplicates dropped.
     openAIP's schema has objects {"value", "unit", "name", "primary", "remarks"}; a bare
-    frequency string is taken as one without a name, anything else is skipped."""
+    frequency string is taken as one without a name. Some come as such an object written out as
+    a JSON string (seen 2026-12-19, with a MongoDB-style "_id"); those are read. Anything else is
+    skipped."""
     entries = []
     for f in fs if isinstance(fs, list) else []:
+        if isinstance(f, str) and f.lstrip().startswith("{"):
+            try:
+                f = json.loads(f)
+            except ValueError:
+                pass
         if isinstance(f, dict):
             entries.append(f)
         elif isinstance(f, str) and FREQ_RE.match(f.strip()):
             entries.append({"value": f.strip()})
-        elif len(ODD_FREQUENCIES) < 5:
-            ODD_FREQUENCIES.append(f)
+        else:
+            SKIPPED_FREQUENCIES[0] += 1
+            if len(ODD_FREQUENCIES) < 5:
+                ODD_FREQUENCIES.append(f)
     out, seen = [], set()
     for f in sorted(entries, key=lambda f: not f.get("primary")):
         v = str(f.get("value") or "").strip()
@@ -436,7 +446,7 @@ def build(raw_dir, out_dir, base_url, previous=None, today=None):
     with_f = sum(1 for a in spaces if a.get("f"))
     print(f"airspaces with frequencies: {with_f} of {len(spaces)}")
     if ODD_FREQUENCIES:
-        print(f"airspace frequency entries skipped, e.g. {ODD_FREQUENCIES!r}"[:600])
+        print(f"airspace frequency entries skipped: {SKIPPED_FREQUENCIES[0]}, e.g. {ODD_FREQUENCIES!r}"[:600])
     print(f"{len(countries)} countries, {total / 1e6:.1f} MB compressed, changed: {changed}")
     return changed
 
