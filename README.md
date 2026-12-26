@@ -33,10 +33,25 @@ Runway end positions that openAIP lacks (almost all outside the US) come from
    threshold get OurAirports' runway end (since 2026-12-19, marked `"pe": 1`) when the airport is
    within 5 km, the designators match and the ends agree with openAIP's heading (15°) and length
    (20 %); it prints how many runways were placed.
-3. If anything changed, the files become a new release, marked latest. The last 6 releases are kept.
+3. If anything changed, the files become a new release, marked latest. The last 6 chart releases are kept.
 
 The app reads `releases/latest/download/manifest.json` and downloads only the countries the user
 picked, checking each file's SHA-256. The file format is described at the top of `charts.py`.
+
+## Airspace activations
+
+`.github/workflows/activations.yml` runs `aup.py` every hour. It reads the Czech Airspace Use Plan
+([aup.ans.cz](https://aup.ans.cz), ŘLP ČR; today's and, once out, tomorrow's), finds its TSAs and TRAs in
+our Czech chart and, when something changed, replaces `activations.json` in the release `activations`.
+That release is never "latest". The format and the rules are at the top of `aup.py`. A page it can't read
+fails the run and leaves the published file alone. These are plans, not the live state.
+
+```bash
+python3 aup.py out/activations.json --manifest https://github.com/oupa/RemoteFlightCharts/releases/latest/download/manifest.json
+```
+
+GitHub switches scheduled workflows off after 60 days without repository activity and mails the owner
+first; the Actions tab turns them on again.
 
 ## Setup
 

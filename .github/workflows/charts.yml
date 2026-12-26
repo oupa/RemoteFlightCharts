@@ -70,5 +70,5 @@ jobs:
         if: steps.build.outputs.changed != '0' || inputs.force
         run: |
           gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
-            --jq 'sort_by(.createdAt) | reverse | .[6:] | .[].tagName' |
+            --jq 'map(select(.tagName | startswith("charts-"))) | sort_by(.createdAt) | reverse | .[6:] | .[].tagName' |
           while read -r old; do gh release delete "$old" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag; done

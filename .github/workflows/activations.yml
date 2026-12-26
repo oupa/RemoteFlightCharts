@@ -1,0 +1,50 @@
+# Reads the Czech Airspace Use Plan every hour and keeps activations.json in the release
+# "activations" up to date, for RF GPS (aup.py). It uploads only when the plan changed.
+# That release is never marked latest: "latest" is the charts' (charts.yml).
+name: Activations
+
+on:
+  schedule:
+    - cron: "35 * * * *"        # the next day's plan is out around 11:20 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: activations
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Tests
+        run: python -m unittest tests.test_aup
+
+      - name: Read the plan
+        id: read
+        run: |
+          set -o pipefail
+          mkdir -p previous
+          gh release download activations --repo "$GITHUB_REPOSITORY" --pattern activations.json --dir previous || echo "none published yet"
+          python aup.py out/activations.json --previous previous/activations.json \
+            --manifest "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/manifest.json" | tee aup.log
+          echo "changed=$(sed -n 's/^changed: //p' aup.log)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish
+        if: steps.read.outputs.changed != '0'
+        run: |
+          gh release view activations --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
+            gh release create activations --repo "$GITHUB_REPOSITORY" --latest=false --title "Airspace activations" \
+              --notes "Planned activations of Czech TSAs and TRAs, from the Airspace Use Plan of ŘLP ČR (https://aup.ans.cz). For flight simulation only."
+          gh release upload activations out/activations.json --repo "$GITHUB_REPOSITORY" --clobber
